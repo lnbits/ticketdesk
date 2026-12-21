@@ -82,9 +82,12 @@ pub(super) fn recover(_: V) -> Res {
     }
     Ok(json!({"checked":page.len()}))
 }
+fn checkable(o: &V) -> bool {
+    o["status"] == "pending" || (o["status"] == "expired" && o["provider"] == "onchain")
+}
 pub(super) fn refresh(key: &str) -> Res {
     let o = get(O, key, None)?;
-    if o["status"] != "pending" {
+    if !checkable(&o) {
         return Err("Not a pending reservation");
     }
     if o["provider"] != "onchain" {
@@ -96,8 +99,39 @@ pub(super) fn refresh(key: &str) -> Res {
     sync(&o)?;
     Ok(owner_view(get(O, key, None)?))
 }
+fn expire(o: &V) -> Res<()> {
+    tx(|t| {
+        let key = field(o, "id")?;
+        let mut current = get(O, key, Some(t))?;
+        if current != *o || current["status"] != "pending" {
+            return Ok(());
+        }
+        let mut e = get(E, field(o, "parent")?, Some(t))?;
+        let w = wave_mut(&mut e, field(o, "wave")?)?;
+        w["remaining"] = json!(num(w, "remaining") + 1);
+        e["remaining"] = json!(num(&e, "remaining") + 1);
+        current["status"] = json!("expired");
+        put(E, &e, Some(t))?;
+        put(O, &current, Some(t))
+    })
+}
+fn unpaid_after_deadline(o: &V, checked_at: u64, received: u64) -> bool {
+    o["status"] == "pending"
+        && o["depositSeen"] != true
+        && received == 0
+        && checked_at >= num(o, "created").saturating_add(86_400)
+}
+#[test]
+fn only_an_empty_scan_after_the_deadline_releases_a_reservation() {
+    let mut o = json!({"status":"pending","created":100});
+    assert!(!unpaid_after_deadline(&o, 86_499, 0));
+    assert!(unpaid_after_deadline(&o, 86_500, 0));
+    assert!(!unpaid_after_deadline(&o, 86_500, 1));
+    o["depositSeen"] = json!(true);
+    assert!(!unpaid_after_deadline(&o, 86_500, 0));
+}
 fn sync(o: &V) -> Res<()> {
-    if o["status"] != "pending" {
+    if !checkable(o) {
         return Ok(());
     }
     let key = field(o, "id")?;
@@ -111,6 +145,21 @@ fn sync(o: &V) -> Res<()> {
         });
         if chain_paid(o, s.confirmed_sat, s.received_sat) {
             fulfill(key)?;
+        } else if unpaid_after_deadline(o, s.checked_at, s.received_sat) {
+            expire(o)?;
+        } else if (s.received_sat > 0 || o["depositSeen"] == true)
+            && (num(o, "received") != s.received_sat || num(o, "confirmed") != s.confirmed_sat)
+        {
+            // A replacement may remove a previously seen transaction. Hold
+            // the seat for review and never offer the full charge again.
+            change(O, key, |current| {
+                if current == o {
+                    current["depositSeen"] = json!(true);
+                    current["received"] = json!(s.received_sat);
+                    current["confirmed"] = json!(s.confirmed_sat);
+                }
+                Ok(())
+            })?;
         }
     } else {
         let s = h::invoice_status(&h::InvoiceStatusRequest {
@@ -125,19 +174,7 @@ fn sync(o: &V) -> Res<()> {
         {
             fulfill(key)?;
         } else if s.failed && !s.paid && !s.pending {
-            tx(|t| {
-                let mut current = get(O, key, Some(t))?;
-                if current != *o {
-                    return Ok(());
-                }
-                let mut e = get(E, field(o, "parent")?, Some(t))?;
-                let w = wave_mut(&mut e, field(o, "wave")?)?;
-                w["remaining"] = json!(num(w, "remaining") + 1);
-                e["remaining"] = json!(num(&e, "remaining") + 1);
-                current["status"] = json!("expired");
-                put(E, &e, Some(t))?;
-                put(O, &current, Some(t))
-            })?;
+            expire(o)?;
         }
     }
     Ok(())
@@ -168,6 +205,9 @@ pub(super) fn receipt(v: V) -> Res {
         out["guest"] = o["details"]["name"].clone();
         out["wave"] = o["details"]["wave"].clone();
         out["image"] = o["image"].clone();
+    } else if o["depositSeen"] == true && checkable(&o) {
+        out["received"] = o["received"].clone();
+        out["confirmed"] = o["confirmed"].clone();
     } else if o["status"] == "pending" {
         out["pr"] = o["pr"].clone();
     }

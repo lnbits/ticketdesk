@@ -409,7 +409,17 @@ function ticket(o) {
       note('Email · ' + (o.emailStatus || 'Not sent')),
       note('Nostr · ' + (o.nostrStatus || 'Not sent')),
     ),
-    o.status === 'pending' && button('Refresh payment', () => act('refresh')),
+    o.depositSeen &&
+      ['pending', 'expired'].includes(o.status) &&
+      note(
+        o.received +
+          ' sats seen, ' +
+          o.confirmed +
+          ' confirmed. Check this address before taking action.',
+      ),
+    (o.status === 'pending' ||
+      (o.status === 'expired' && o.provider === 'onchain')) &&
+      button('Refresh payment', () => act('refresh')),
     o.status === 'issuing' &&
       note('Issuance uncertain. Reconcile this reservation manually.'),
     paid &&
@@ -516,6 +526,19 @@ function receipt() {
       ),
       button('Check status', poll),
     ],
+    p.received != null &&
+      note(
+        p.received +
+          ' of ' +
+          p.amount +
+          ' sats seen, ' +
+          p.confirmed +
+          ' confirmed. Do not send again. Contact the organizer for partial or missing payments.',
+      ),
+    p.status === 'late payment' &&
+      note(
+        'Payment arrived after expiry. Contact the organizer for a refund review.',
+      ),
     p.status === 'pending' && [
       p.pr &&
         (p.pr.startsWith('https://')
@@ -591,6 +614,10 @@ function customerPage() {
             field(g, 'refund', 'Lightning refund address (optional)'),
             w.price > 0 && select(g, 'method', 'Pay with', methods),
           ]),
+          g.method === 'onchain' &&
+            note(
+              'Unpaid on-chain reservations expire after 24 hours and a fresh empty scan. Save the private receipt.',
+            ),
           button(w.price > 0 ? 'Reserve ticket' : 'Register', order),
         ],
   )

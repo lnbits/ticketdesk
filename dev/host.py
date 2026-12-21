@@ -552,10 +552,54 @@ async def run_tests(base):
                     vout=[dict(value=10, scriptpubkey_address=address.address)],
                 )
             )
-            assert (await call("GET", path))["status"] == "pending"
+            waiting = await call("GET", path)
+            assert (
+                waiting["status"] == "pending"
+                and waiting["received"] == 10
+                and "pr" not in waiting
+            )
+            assert not (await call("POST", "/submit/" + event["id"], checkout))["pr"]
             snapshot.transactions[0]["status"] = dict(confirmed=True, block_height=1)
             assert (await call("GET", path))["ticket"] == item["id"]
             assert allocate.await_count == 1
+
+            # Backdate only the component's clock for issuance. Keep the
+            # scanner's normal checks for fresh snapshots and matching tokens.
+            address.id = "second-address"
+            address.address = "mock-second-address"
+            snapshot.address_id = address.id
+            snapshot.transactions.clear()
+            before = (await call("GET", "/view/" + event["id"]))["remaining"]
+            with patch(
+                "lnbits.core.wasm_ext.api.host.time",
+                SimpleNamespace(time=lambda: clock - 86401),
+            ):
+                older = await call(
+                    "POST",
+                    "/submit/" + event["id"],
+                    dict(checkout, attempt=secrets.token_hex(16)),
+                )
+            late = "/receipt/" + older["id"]
+            assert (await call("GET", "/view/" + event["id"]))[
+                "remaining"
+            ] == before - 1
+            assert (await call("GET", late))["status"] == "expired"
+            assert (await call("GET", late))["status"] == "expired"
+            assert (await call("GET", "/view/" + event["id"]))["remaining"] == before
+            snapshot.transactions.append(
+                dict(
+                    txid="2" * 64,
+                    status=dict(confirmed=True, block_height=2),
+                    vout=[dict(value=10, scriptpubkey_address=address.address)],
+                )
+            )
+            status = await call(
+                "POST", "/manage", dict(action="refresh", ticket=older["id"])
+            )
+            assert status["status"] == "late payment"
+            assert "ticket" not in await call("GET", late)
+            await rejected("/manage", dict(action="checkin", ticket=older["id"]))
+            assert (await call("GET", "/view/" + event["id"]))["remaining"] == before
         print(
             "Verified on-chain reservation and confirmed scan with simulated wallet",
             flush=True,

@@ -217,6 +217,9 @@ pub(super) fn submit(v: V) -> Res {
         return Err("Enter a valid npub");
     }
     let method = text(&v, "method");
+    if method == "onchain" && attempt.is_empty() {
+        return Err("Use a private on-chain checkout attempt");
+    }
     let details = json!({"name":name,"email":email,"npub":npub,"refund":text(&v,"refund"),"promo":code,"wave":w["title"]});
     if !attempt.is_empty() {
         let (matches, _) = rows(O, json!({"attempt":attempt}), 0, 1)?;
@@ -232,7 +235,7 @@ pub(super) fn submit(v: V) -> Res {
                 return Err("Checkout issuance uncertain. Contact the organizer before retrying");
             }
             return Ok(
-                json!({"id":prior["id"],"amount":prior["amount"],"pr":if prior["status"]=="pending"{prior["pr"].clone()}else{V::Null}}),
+                json!({"id":prior["id"],"amount":prior["amount"],"pr":if prior["status"]=="pending" && prior["depositSeen"]!=true{prior["pr"].clone()}else{V::Null}}),
             );
         }
     }
