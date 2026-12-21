@@ -84,7 +84,7 @@ async function management(frame, width) {
 }
 
 let ticket
-async function customer(frame, width) {
+async function customer(frame, width, page) {
   await frame.getByText('Fixture', { exact: true }).first().waitFor()
   await frame.getByLabel('Full name').fill('Browser guest')
   await frame.getByLabel('Email').fill('browser@example.org')
@@ -97,6 +97,10 @@ async function customer(frame, width) {
     })
     .waitFor()
   await frame.locator('.qr canvas').first().waitFor()
+  const receipt = await frame.getByText('/ext/ticketdesk/r/').innerText()
+  await page.reload()
+  await frame.locator('.qr canvas').first().waitFor()
+  assert.equal(await frame.getByText('/ext/ticketdesk/r/').innerText(), receipt)
   if (width === 390) {
     await frame.getByText('Browser guest', { exact: true }).waitFor()
     ticket = await frame.getByText(/^r_[a-zA-Z0-9_]+$/).innerText()

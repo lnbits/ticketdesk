@@ -54,6 +54,10 @@
         {
           "name": "attempt",
           "type": "string"
+        },
+        {
+          "name": "automatic",
+          "type": "string"
         }
       ]
     }

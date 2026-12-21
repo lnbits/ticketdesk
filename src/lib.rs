@@ -63,6 +63,7 @@ fn put(table: &str, v: &V, t: Option<&str>) -> Res<()> {
     let mut row = json!({"id":field(v,"id")?,"wallet":text(v,"wallet"),"parent":text(v,"parent"),"provider":text(v,"provider"),"data_json":v.to_string()});
     if table == O {
         row["state"] = v["status"].clone();
+        row["automatic"] = json!(if ready_for_refund(v) { "ready" } else { "" });
         row["attempt"] = json!(text(v, "attempt"));
     }
     if !h::storage_set(&h::StorageSetRequest {
@@ -189,34 +190,37 @@ fn manage(v: V) -> Res {
             put(E, &e, None)?;
             Ok(e)
         }
-        "toggle" | "cancel" | "delete" | "rotate" => change(E, field(&v, "id")?, |e| {
-            if e["revision"] != v["revision"] || e["deleted"] == true {
-                return Err("Refresh the event");
-            }
-            match text(&v, "action") {
-                "delete" => {
-                    if num(e, "capacity") != num(e, "remaining") {
-                        return Err(
-                            "Cancel events with reservations to preserve the payment history",
-                        );
+        "toggle" | "cancel" | "delete" | "rotate" | "stopRefunds" => {
+            change(E, field(&v, "id")?, |e| {
+                if e["revision"] != v["revision"] || e["deleted"] == true {
+                    return Err("Refresh the event");
+                }
+                match text(&v, "action") {
+                    "stopRefunds" => e["autoLimit"] = json!(0),
+                    "delete" => {
+                        if num(e, "capacity") != num(e, "remaining") {
+                            return Err(
+                                "Cancel events with reservations to preserve the payment history",
+                            );
+                        }
+                        e["deleted"] = json!(true);
+                        e["active"] = json!(false);
                     }
-                    e["deleted"] = json!(true);
-                    e["active"] = json!(false);
+                    "cancel" => {
+                        e["cancelled"] = json!(true);
+                        e["active"] = json!(false);
+                    }
+                    "rotate" => e["scanner"] = json!(format!("{}{}", id(), id())),
+                    _ => e["active"] = json!(!cancelled(e, now()) && e["active"] != true),
                 }
-                "cancel" => {
-                    e["cancelled"] = json!(true);
-                    e["active"] = json!(false);
-                }
-                "rotate" => e["scanner"] = json!(format!("{}{}", id(), id())),
-                _ => e["active"] = json!(!cancelled(e, now()) && e["active"] != true),
-            }
-            e["revision"] = json!(id());
-            Ok(())
-        }),
+                e["revision"] = json!(id());
+                Ok(())
+            })
+        }
         "checkin" => checkin(&v, false),
         "recover" => recover(v),
         "refresh" | "release" => refresh(field(&v, "ticket")?),
-        "refund" => refund(field(&v, "ticket")?),
+        "refund" => refund(field(&v, "ticket")?, false),
         "reconcile" => reconcile(field(&v, "ticket")?),
         "notify" => notify(field(&v, "ticket")?, true),
         _ => Err("Unknown operation"),
@@ -262,7 +266,7 @@ impl Guest for Port {
         run(s, |v| checkin(&v, true), false)
     }
     fn recover(s: String) -> String {
-        run(s, recover, false)
+        run(s, scheduled, false)
     }
     fn manage(s: String) -> String {
         run(s, manage, false)

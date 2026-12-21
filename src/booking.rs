@@ -114,6 +114,11 @@ pub(super) fn configure(e: &mut V, v: &V) -> Res<()> {
     for k in ["email", "nostr", "zeroConf"] {
         e[k] = json!(v[k] == true);
     }
+    let limit = num(v, "autoLimit");
+    if limit > 100_000_000 {
+        return Err("Refund limit exceeds 100 million sats");
+    }
+    e["autoLimit"] = json!(limit);
     e["title"] = json!(title);
     e["starts"] = json!(starts);
     e["ends"] = json!(ends);
@@ -172,7 +177,20 @@ fn price(e: &V, w: &V, code: &str) -> Res<f64> {
     })
 }
 pub(super) fn submit(v: V) -> Res {
-    let e = active(field(&v, "id")?)?;
+    let event = field(&v, "id")?;
+    let attempt = text(&v, "attempt");
+    if (!attempt.is_empty() || v["recoverOnly"] == true)
+        && (attempt.len() != 32 || !attempt.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("Invalid reservation attempt");
+    }
+    if v["recoverOnly"] == true {
+        // After a lost response the tab can still hold the private attempt
+        // ID. Return only the matching receipt, including closed events.
+        let (page, _) = rows(O, json!({"attempt":attempt,"parent":event}), 0, 1)?;
+        return Ok(json!({"id":page.first().map(|o|o["id"].clone())}));
+    }
+    let e = active(event)?;
     let time = now();
     let w = e["waves"]
         .as_array()
@@ -199,12 +217,8 @@ pub(super) fn submit(v: V) -> Res {
         return Err("Enter a valid npub");
     }
     let method = text(&v, "method");
-    let attempt = text(&v, "attempt");
     let details = json!({"name":name,"email":email,"npub":npub,"refund":text(&v,"refund"),"promo":code,"wave":w["title"]});
     if !attempt.is_empty() {
-        if attempt.len() != 32 || !attempt.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("Invalid reservation attempt");
-        }
         let (matches, _) = rows(O, json!({"attempt":attempt}), 0, 1)?;
         if let Some(prior) = matches.first() {
             if prior["parent"] != e["id"]
@@ -263,7 +277,7 @@ pub(super) fn submit(v: V) -> Res {
     };
     let key = id();
     let free = price == 0.0;
-    let o = json!({"id":key,"attempt":attempt,"method":method,"parent":e["id"],"wallet":wallet,"provider":provider,"amount":amount,"msat":amount*1000,"created":time,"wave":w["id"],"details":details,"image":w["image"],"zeroConf":e["zeroConf"]==true,"status":if free{"paid"}else{"issuing"}});
+    let o = json!({"id":key,"attempt":attempt,"method":method,"parent":e["id"],"wallet":wallet,"provider":provider,"amount":amount,"msat":amount*1000,"created":time,"autoLimit":e["autoLimit"],"wave":w["id"],"details":details,"image":w["image"],"zeroConf":e["zeroConf"]==true,"status":if free{"paid"}else{"issuing"}});
     tx(|t| {
         let mut current = get(E, field(&e, "id")?, Some(t))?;
         if current["revision"] != e["revision"] {

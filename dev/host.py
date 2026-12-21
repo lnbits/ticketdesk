@@ -132,6 +132,7 @@ async def run_tests(base):
             origin=base,
             description="Test",
             email=True,
+            nostr=True,
             waves=[
                 dict(
                     title="Standard",
@@ -219,9 +220,12 @@ async def run_tests(base):
         from unittest.mock import AsyncMock
 
         mailer = AsyncMock()
-        with patch.object(
-            Settings, "is_email_notifications_configured", return_value=True
-        ), patch("lnbits.core.services.notifications.send_email", mailer):
+        with (
+            patch.object(
+                Settings, "is_email_notifications_configured", return_value=True
+            ),
+            patch("lnbits.core.services.notifications.send_email", mailer),
+        ):
             sent = await call(
                 "POST", "/manage", dict(action="notify", ticket=sale["id"])
             )
@@ -231,13 +235,49 @@ async def run_tests(base):
         assert (await call("POST", "/manage", check))["status"] == "admitted"
         assert (await api.post(url + "/manage", json=check)).status_code == 400
         # Race for the last discounted seat. Only a paid receipt can be scanned.
-        last = dict(guest, wave=entry["waves"][1]["id"], promo="free")
+        import nostr_sdk as nip
+        from lnbits.settings import settings
+
+        sender = nip.Keys.generate()
+        recipient = nip.Keys.generate()
+        last = dict(
+            guest,
+            wave=entry["waves"][1]["id"],
+            promo="free",
+            npub=recipient.public_key().to_bech32(),
+        )
         attempts = await asyncio.gather(
             *(api.post(url + submit, json=last) for _ in range(2))
         )
         assert sorted(r.status_code for r in attempts) == [200, 400]
         free = next(r.json() for r in attempts if r.status_code == 200)
         assert free["amount"] == 0
+        # No relay traffic. Verify the signed DM uses the configured protocol
+        # and that only the disposable recipient can read the ticket link.
+        relay = "wss://relay.invalid"
+        publish = AsyncMock(return_value=("fixture", {relay: "accepted"}))
+        with (
+            patch.object(settings, "lnbits_nostr_notifications_enabled", True),
+            patch.object(settings, "lnbits_nostr_notifications_protocol", "nip04"),
+            patch.object(
+                settings,
+                "lnbits_nostr_notifications_private_key",
+                sender.secret_key().to_hex(),
+            ),
+            patch.object(settings, "lnbits_nostr_messaging_relays", [relay]),
+            patch("lnbits.core.wasm_ext.api.messaging.publish_event", publish),
+        ):
+            sent = await call(
+                "POST", "/manage", dict(action="notify", ticket=free["id"])
+            )
+            assert sent["nostrStatus"] == "accepted" and publish.await_count == 1
+            event = json.loads(publish.await_args.args[2])
+            assert event["kind"] == 4 and free["id"] not in event["content"]
+            plaintext = await nip.NostrSigner.keys(recipient).nip04_decrypt(
+                sender.public_key(), event["content"]
+            )
+            assert "/ext/ticketdesk/r/" + free["id"] in plaintext
+        print("Verified encrypted ticket delivery to a simulated relay", flush=True)
         scan = "/scan/" + entry["id"]
         await rejected(scan, dict(ticket=free["id"], code="wrong"))
         valid = dict(ticket=free["id"], code=entry["scanner"])
@@ -364,9 +404,10 @@ async def run_tests(base):
                 SimpleNamespace(pr=pending_pr, successAction=None),
             )
         )
-        with patch(
-            "lnbits.core.services.lnurl.fetch_lnurl_pay_request", resolve
-        ), patch("lnbits.core.services.payments.pay_invoice", pending_result):
+        with (
+            patch("lnbits.core.services.lnurl.fetch_lnurl_pay_request", resolve),
+            patch("lnbits.core.services.payments.pay_invoice", pending_result),
+        ):
             request = dict(action="refund", ticket=second["id"])
             await rejected("/manage", request)
             await rejected("/manage", request)
@@ -517,6 +558,116 @@ async def run_tests(base):
             assert allocate.await_count == 1
         print(
             "Verified on-chain reservation and confirmed scan with simulated wallet",
+            flush=True,
+        )
+
+        from lnbits.core.crud.scheduler import get_scheduled_jobs_paginated
+        from lnbits.core.wasm_ext.wasm.scheduler import dispatch_wasm_schedule
+
+        jobs = await get_scheduled_jobs_paginated("extension:" + EXT, owned.user)
+        assert len(jobs.data) == 1
+        job = jobs.data[0]
+        (
+            await api.post(
+                endpoint + "/permissions/background-payment",
+                json={
+                    "wallet_id": wallet["id"],
+                    "max_amount": 10,
+                    "destination_policy": "external_allowed",
+                },
+            )
+        ).raise_for_status()
+
+        async def paid_ticket():
+            e = await call(
+                "POST",
+                "/manage",
+                dict(
+                    data, title="Capped refunds", email=False, nostr=False, autoLimit=10
+                ),
+            )
+            booking = await call(
+                "POST",
+                "/submit/" + e["id"],
+                dict(guest, wave=e["waves"][0]["id"], refund="test@example.org"),
+            )
+            async with httpx.AsyncClient(
+                base_url=base,
+                headers={"X-Api-Key": payer["adminkey"]},
+                trust_env=False,
+                timeout=30,
+            ) as buyer:
+                (
+                    await buyer.post(
+                        "/api/v1/payments", json={"out": True, "bolt11": booking["pr"]}
+                    )
+                ).raise_for_status()
+            assert (await call("GET", "/receipt/" + booking["id"]))["status"] == "paid"
+            return e, booking["id"]
+
+        # Require the owner grant, both stored caps, an unused Lightning
+        # ticket, a canceled event and an invoice for the exact paid amount.
+        with patch(
+            "lnbits.core.services.lnurl.fetch_lnurl_pay_request", AsyncMock()
+        ) as fetch:
+            for amount in (10, 9):
+                e, order = await paid_ticket()
+                invoice = (
+                    (
+                        await api.post(
+                            "/api/v1/payments",
+                            headers={"X-Api-Key": payer["adminkey"]},
+                            json={
+                                "out": False,
+                                "amount": amount,
+                                "memo": "test refund",
+                            },
+                        )
+                    )
+                    .raise_for_status()
+                    .json()["bolt11"]
+                )
+                fetch.return_value = (
+                    SimpleNamespace(),
+                    SimpleNamespace(pr=invoice, successAction=None),
+                )
+                fetch.reset_mock()
+                await dispatch_wasm_schedule(job)
+                assert fetch.await_count == 0
+                await call(
+                    "POST",
+                    "/manage",
+                    dict(action="cancel", id=e["id"], revision=e["revision"]),
+                )
+                await dispatch_wasm_schedule(job)
+                await dispatch_wasm_schedule(job)
+                updated = next(
+                    o
+                    for o in (await call("GET", "/dashboard"))["orders"]
+                    if o["id"] == order
+                )
+                assert fetch.await_count == 1, updated
+                if amount == 10:
+                    assert updated["refundStatus"] == "refunded", updated
+                    await rejected("/manage", dict(action="refund", ticket=order))
+                else:
+                    assert "refundStatus" not in updated
+                    assert updated["automaticState"] == "Invalid refund invoice"
+            e, order = await paid_ticket()
+            e = await call(
+                "POST",
+                "/manage",
+                dict(action="stopRefunds", id=e["id"], revision=e["revision"]),
+            )
+            await call(
+                "POST",
+                "/manage",
+                dict(action="cancel", id=e["id"], revision=e["revision"]),
+            )
+            await dispatch_wasm_schedule(job)
+            assert fetch.await_count == 1
+        print(
+            "Verified automatic opt-in refunds, amount mismatch, deactivation and no repeated attempts",
             flush=True,
         )
 

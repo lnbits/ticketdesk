@@ -10,7 +10,7 @@ const view = ref('loading'),
   search = ref(''),
   draft = ref(null)
 
-let key, timer
+let key, timer, serviceId, sessionKey
 const url = (id) => origin + '/ext/ticketdesk/p/' + id
 const card = (...children) => h('section', children)
 const note = (text) => h('p', text)
@@ -176,6 +176,7 @@ function edit(e) {
     : {
         wallet: page.value.wallets.find((w) => w.type === 'lightning')?.id,
         minimum: 0,
+        autoLimit: 0,
         waves: [newWave()],
         promos: [],
         chain: '',
@@ -251,6 +252,16 @@ function editor(d) {
       button('Add code', () => d.promos.push({ percent: 10, active: true })),
     ),
     details(
+      'Automatic refunds',
+      note(
+        'Set zero to keep refunds manual. A positive limit permits one refund per unused Lightning ticket for a canceled event, including when minimum sales are missed. The wallet grant applies across events and is a per-payment limit. Routing fees may apply.',
+      ),
+      field(d, 'autoLimit', 'Maximum refund per ticket (sats)', 'number', {
+        min: 0,
+        max: 100000000,
+      }),
+    ),
+    details(
       'Notifications',
       h('div', { class: 'fields' }, [
         field(d, 'email', 'Email', 'checkbox'),
@@ -260,6 +271,20 @@ function editor(d) {
       ]),
     ),
     button(d.id ? 'Save' : 'Create', async () => {
+      const previous = page.value.entries.find((e) => e.id === d.id)
+      if (d.autoLimit > 0 && d.autoLimit !== previous?.autoLimit) {
+        if (!Number.isSafeInteger(d.autoLimit) || d.autoLimit > 100000000)
+          throw Error('Invalid refund limit')
+        const grant = await request({
+          action: 'permissions.request_background_payment',
+          grant: {
+            walletId: d.wallet,
+            maxAmount: d.autoLimit,
+            destinationPolicy: 'external_allowed',
+          },
+        })
+        if (!grant.approved) throw Error('Spending permission declined')
+      }
       await manage(d.id ? 'edit' : 'create', d, { ...d, origin })
       draft.value = null
     }),
@@ -314,6 +339,14 @@ function entry(e) {
         e.sold + ' sold',
       ].join(' · '),
     ),
+    e.autoLimit > 0 && [
+      note(
+        'Automatic refunds up to ' +
+          e.autoLimit +
+          ' sats per eligible ticket if canceled.',
+      ),
+      button('Stop automatic refunds', () => manage('stopRefunds', e)),
+    ],
     !e.cancelled && [
       button('Edit', () => edit(e)),
       button(e.active ? 'Pause' : 'Resume', () => manage('toggle', e)),
@@ -359,6 +392,13 @@ function ticket(o) {
         .join(' · '),
     ),
     note(o.id),
+    o.automaticState &&
+      !o.refundStatus &&
+      note(
+        o.automaticState === 'resolving'
+          ? 'Automatic refund unresolved. Check wallet records before taking action.'
+          : o.automaticState,
+      ),
     details(
       'Booking details',
       note(o.details.email),
@@ -452,6 +492,11 @@ async function poll() {
 }
 async function order() {
   guest.value.attempt ??= crypto.randomUUID().replaceAll('-', '')
+  await request({
+    action: 'storage.session.set',
+    key: sessionKey,
+    value: guest.value.attempt,
+  })
   const res = await call('/submit/' + key, 'POST', guest.value)
   key = res.id
   view.value = 'receipt'
@@ -465,6 +510,12 @@ function receipt() {
     heading(p.status),
     p.confirmation && note(p.confirmation),
     p.refundStatus && note('Refund · ' + p.refundStatus),
+    p.status === 'issuing' && [
+      note(
+        'Issuance uncertain. Contact the organizer before making another reservation.',
+      ),
+      button('Check status', poll),
+    ],
     p.status === 'pending' && [
       p.pr &&
         (p.pr.startsWith('https://')
@@ -481,6 +532,25 @@ function receipt() {
     ],
     note('Save your private receipt link'),
     note(origin + '/ext/ticketdesk/r/' + key),
+    sessionKey &&
+      ['paid', 'admitted', 'expired'].includes(p.status) &&
+      confirmButton('Book another seat', key + 'new', async () => {
+        const service = await call('/view/' + serviceId)
+        await request({
+          action: 'storage.session.set',
+          key: sessionKey,
+          value: '',
+        })
+        clearTimeout(timer)
+        key = serviceId
+        page.value = service
+        guest.value = {
+          method: 'lightning',
+          wave: service.waves.find((w) => w.open)?.id,
+        }
+        confirm.value = ''
+        view.value = 'public'
+      }),
   )
 }
 function customerPage() {
@@ -558,6 +628,25 @@ run(async () => {
     return
   }
   if (context.public) {
+    serviceId = key
+    sessionKey = 'booking.' + key
+    const saved = await request({
+      action: 'storage.session.get',
+      key: sessionKey,
+    })
+    if (saved.value) {
+      const prior = await call('/submit/' + key, 'POST', {
+        attempt: saved.value,
+        recoverOnly: true,
+      })
+      if (prior.id) {
+        key = prior.id
+        view.value = 'receipt'
+        await poll()
+        return
+      }
+      guest.value.attempt = saved.value
+    }
     page.value = await call('/view/' + key)
     guest.value.wave = page.value.waves.find((w) => w.open)?.id
   } else await reload()

@@ -32,6 +32,7 @@ async function check(route) {
     average: 0,
   }
   const bridge = {
+    request: async () => ({ value: '' }),
     followTheme: async () => ({
       public: !owner,
       routeParams: owner

@@ -197,7 +197,7 @@
     },
     {
       "id": "scheduler.user",
-      "description": "Check pending reservations each minute.",
+      "description": "Check pending reservations and process opt-in refunds for canceled events.",
       "policies": [
         {
           "handler": "recover",
@@ -206,6 +206,10 @@
           "max_jobs_per_user": 1
         }
       ]
+    },
+    {
+      "id": "wallet.pay_invoice_background",
+      "description": "Refund eligible canceled Lightning tickets only with an event limit and a separate wallet grant."
     }
   ],
   "wasm": {

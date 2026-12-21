@@ -70,6 +70,14 @@ pub(super) fn recover(_: V) -> Res {
     let offset = (now() / 60 % total.div_ceil(6)) * 6;
     let (page, _) = rows(O, pending, offset as u32, 6)?;
     for o in &page {
+        // Stored status can remain pending past expiry until the wallet
+        // checks with its funding source. Only a definitive failure releases it.
+        if text(o, "provider").is_empty() && now() >= num(o, "created").saturating_add(900) {
+            h::refresh_payment(&h::RefreshPaymentRequest {
+                wallet_id: field(o, "wallet")?.into(),
+                checking_id: field(o, "hash")?.into(),
+            });
+        }
         sync(o)?;
     }
     Ok(json!({"checked":page.len()}))
@@ -255,17 +263,105 @@ pub(super) fn notify(key: &str, manual: bool) -> Res {
     Ok(owner_view(get(O, key, None)?))
 }
 
+pub(super) fn ready_for_refund(o: &V) -> bool {
+    let msat = num(o, "msat");
+    o["status"] == "paid"
+        && text(o, "provider").is_empty()
+        && o["refundStatus"].is_null()
+        && o["automaticState"].is_null()
+        && !text(&o["details"], "refund").is_empty()
+        && !text(o, "hash").is_empty()
+        && msat >= 1000
+        && msat.is_multiple_of(1000)
+        && msat / 1000 <= num(o, "autoLimit")
+}
+fn allowed(o: &V, e: &V) -> bool {
+    o["wallet"] == e["wallet"] && num(o, "msat") / 1000 <= num(e, "autoLimit")
+}
+#[test]
+fn automatic_refunds_require_two_limits_and_an_unused_lightning_ticket() {
+    let o = json!({"status":"paid","msat":10000,"wallet":"w","hash":"invoice","autoLimit":10,"details":{"refund":"test@example.org"}});
+    let e = json!({"wallet":"w","autoLimit":10});
+    assert!(ready_for_refund(&o) && allowed(&o, &e));
+    assert!(!allowed(&o, &json!({"wallet":"w","autoLimit":9})));
+    assert!(!allowed(&o, &json!({"wallet":"other","autoLimit":10})));
+    for (field, val) in [
+        ("msat", json!(0)),
+        ("msat", json!(1001)),
+        ("autoLimit", json!(9)),
+        ("details", V::Null),
+        ("provider", json!("stripe")),
+        ("provider", json!("onchain")),
+        ("status", json!("admitted")),
+        ("refundStatus", json!("pending")),
+        ("automaticState", json!("resolving")),
+    ] {
+        let mut bad = o.clone();
+        bad[field] = val;
+        assert!(!ready_for_refund(&bad));
+    }
+}
+pub(super) fn scheduled(v: V) -> Res {
+    // At most one refund per run. Never re-enqueue an interrupted transfer.
+    let filter = json!({"automatic":"ready"});
+    let (_, total) = rows(O, filter.clone(), 0, 1)?;
+    if total > 0 {
+        let offset = (now() / 60 % total.div_ceil(6)) * 6;
+        let (page, _) = rows(O, filter, offset as u32, 6)?;
+        for o in page {
+            let e = get(E, field(&o, "parent")?, None)?;
+            if !cancelled(&e, now()) || !allowed(&o, &e) || !ready_for_refund(&o) {
+                continue;
+            }
+            let key = field(&o, "id")?;
+            change(O, key, |current| {
+                if !ready_for_refund(current) {
+                    return Err("Refund has already been handled");
+                }
+                current["automaticState"] = json!("resolving");
+                Ok(())
+            })?;
+            let result = refund(key, true);
+            change(O, key, |current| {
+                current["automaticState"] = json!(match result {
+                    Ok(_) => "completed",
+                    Err(msg) => msg,
+                });
+                Ok(())
+            })?;
+            break;
+        }
+    }
+    recover(v)
+}
+
 fn refundable(o: &V, e: &V) -> bool {
     (o["status"] == "late payment"
         || (cancelled(e, now()) && matches!(text(o, "status"), "paid" | "admitted")))
         && num(o, "msat") >= 1000
         && o["refundStatus"].is_null()
 }
-pub(super) fn refund(key: &str) -> Res {
+pub(super) fn refund(key: &str, automatic: bool) -> Res {
     let o = get(O, key, None)?;
     let e = get(E, field(&o, "parent")?, None)?;
     if !refundable(&o, &e) {
         return Err("Ticket is not eligible or refund already attempted");
+    }
+    if automatic {
+        if !allowed(&o, &e) || o["automaticState"] != "resolving" {
+            return Err("Automatic refund disabled");
+        }
+        let status = h::invoice_status(&h::InvoiceStatusRequest {
+            source_id: key.into(),
+            payment_hash: field(&o, "hash")?.into(),
+        });
+        if !status.paid
+            || status.pending
+            || status.failed
+            || i128::from(status.amount_msat) != i128::from(num(&o, "msat"))
+        {
+            return Err("Review the original payment");
+        }
     }
     let sats = num(&o, "msat") / 1000;
     let wallet = field(&e, "wallet")?.to_owned();
@@ -295,15 +391,20 @@ pub(super) fn refund(key: &str) -> Res {
     }
     // This write is the only spend claim. Trap, timeout and unknown results
     // all leave it in place. Recovery never issues another payment.
-    change(O, key, |current| {
-        if !refundable(current, &e) {
+    tx(|t| {
+        let mut current = get(O, key, Some(t))?;
+        let e = get(E, field(&current, "parent")?, Some(t))?;
+        if automatic && (!allowed(&current, &e) || current["automaticState"] != "resolving") {
+            return Err("Automatic refund disabled");
+        }
+        if !refundable(&current, &e) {
             return Err("Refund already claimed");
         }
         current["refundStatus"] = json!("uncertain");
         current["refundHash"] = json!(hash);
         current["refundInvoice"] = json!(invoice.bolt11);
         current["refundWallet"] = json!(wallet);
-        Ok(())
+        put(O, &current, Some(t))
     })?;
     let payment = h::pay_invoice(&h::PayInvoiceRequest {
         wallet_id: wallet,
