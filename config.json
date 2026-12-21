@@ -1,0 +1,265 @@
+{
+  "id": "ticketdesk",
+  "name": "Ticket Desk",
+  "short_description": "Sell and register event tickets",
+  "version": "0.1.0",
+  "min_lnbits_version": "1.8.0-rc1",
+  "extension_type": "wasm",
+  "admin_only": false,
+  "warning": "Development build for isolated FakeWallet testing only.",
+  "ui_routes": [
+    {
+      "path": "/ticketdesk",
+      "entrypoint": "ui/index.html",
+      "auth": "user"
+    },
+    {
+      "path": "/ticketdesk/p/{id}",
+      "entrypoint": "ui/index.html",
+      "auth": "public",
+      "path_params": {
+        "id": "id"
+      }
+    },
+    {
+      "path": "/ticketdesk/r/{receipt}",
+      "entrypoint": "ui/index.html",
+      "auth": "public",
+      "path_params": {
+        "receipt": "receipt"
+      }
+    },
+    {
+      "path": "/ticketdesk/scan/{scanner}",
+      "auth": "public",
+      "entrypoint": "ui/index.html",
+      "path_params": {
+        "scanner": "scanner"
+      }
+    }
+  ],
+  "api_routes": [
+    {
+      "method": "POST",
+      "path": "/manage",
+      "export": "manage",
+      "auth": "user",
+      "response_mode": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/dashboard",
+      "export": "dashboard",
+      "auth": "user",
+      "response_mode": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/view/{id}",
+      "export": "show",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "entries",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/submit/{id}",
+      "export": "submit",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "entries",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/receipt/{id}",
+      "export": "receipt",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "orders",
+        "idParam": "id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/scan/{id}",
+      "export": "scan",
+      "auth": "public",
+      "response_mode": "http",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "entries",
+        "idParam": "id"
+      }
+    }
+  ],
+  "permissions": [
+    {
+      "id": "ext.storage.read",
+      "description": "Load your settings and records."
+    },
+    {
+      "id": "ext.storage.write",
+      "description": "Persist your settings and records."
+    },
+    {
+      "id": "ext.storage.transaction",
+      "description": "Keep concurrent changes consistent."
+    },
+    {
+      "id": "utils.basic",
+      "description": "Generate secure identifiers and validate input."
+    },
+    {
+      "id": "wallet.list",
+      "description": "Choose an owned wallet."
+    },
+    {
+      "id": "wallet.create_invoice_public",
+      "description": "Invoice only the receiving wallet bound to an order.",
+      "policies": [
+        {
+          "table": "orders",
+          "wallet_field": "wallet"
+        }
+      ]
+    },
+    {
+      "id": "wallet.invoice_status",
+      "description": "Verify payment before fulfillment."
+    },
+    {
+      "id": "onchain.reserve_address_public",
+      "description": "Reserve a ticket-specific receiving address.",
+      "policies": [
+        {
+          "table": "orders",
+          "wallet_field": "wallet",
+          "source_id_field": "parent"
+        }
+      ]
+    },
+    {
+      "id": "onchain.payments.read",
+      "description": "Check confirmation of a saved ticket address."
+    },
+    {
+      "id": "wallet.create_fiat_invoice_public",
+      "description": "Create checkout through the configured provider.",
+      "policies": [
+        {
+          "table": "orders",
+          "wallet_field": "wallet",
+          "provider_field": "provider"
+        }
+      ]
+    },
+    {
+      "id": "wallet.pay_invoice",
+      "description": "Pay a canceled ticket refund after explicit organizer approval."
+    },
+    {
+      "id": "wallet.payments.refresh",
+      "description": "Reconcile an existing invoice or refund without repeating payment."
+    },
+    {
+      "id": "ui.camera.scan_qr",
+      "description": "Read attendee QR codes at check-in after user approval."
+    },
+    {
+      "id": "messaging.send_email",
+      "description": "Send confirmed tickets to the recorded email address."
+    },
+    {
+      "id": "messaging.send_nostr_dm",
+      "description": "Send confirmed tickets to the recorded Nostr public key."
+    },
+    {
+      "id": "assets",
+      "description": "Upload and display public event banners and ticket artwork."
+    },
+    {
+      "id": "scheduler.user",
+      "description": "Check pending reservations and process opt-in refunds for canceled events.",
+      "policies": [
+        {
+          "handler": "recover",
+          "cron_expression": "* * * * *",
+          "timezone": "UTC",
+          "max_jobs_per_user": 1
+        }
+      ]
+    },
+    {
+      "id": "wallet.pay_invoice_background",
+      "description": "Refund eligible canceled Lightning tickets only with an event limit and a separate wallet grant."
+    }
+  ],
+  "wasm": {
+    "module": "wasm/ticketdesk.wasm",
+    "wit": "wasm/ticketdesk.wit",
+    "world": "ticketdesk",
+    "exports": [
+      {
+        "name": "manage",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "dashboard",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "show",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "submit",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "receipt",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "settle",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "scan",
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "recover",
+        "visibility": "event",
+        "sync": true
+      }
+    ]
+  },
+  "events": {
+    "onInvoicePaid": "settle"
+  }
+}
