@@ -21,7 +21,7 @@ Rust WASM migration of [LNbits Events](https://github.com/lnbits/events/tree/992
 
 ## Verification
 
-Use Rust 1.96.1, Node.js 24 and Python 3.12. Set `LNBITS_CORE_PATH` to an isolated checkout of [LNbits dev](https://github.com/lnbits/lnbits/commit/19b80723d1bc3a4207b03efc76819c7825fedb83).
+Use Rust 1.96.1, Node.js 24 and Python 3.12. Set `LNBITS_CORE_PATH` to an isolated checkout of [LNbits dev](https://github.com/lnbits/lnbits/commit/1e19454393f2f3b8479ec2decd1e1ff636c20ea8).
 
 ```sh
 rustup target add wasm32-wasip2
